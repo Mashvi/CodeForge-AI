@@ -1,7 +1,12 @@
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from services.ai_service import generate_code_review
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
+
+from services.ai_service import (
+    generate_code_review,
+    extract_review_score
+)
 
 from app.database import get_db
 from app.models import User, Repository, CodeReview
@@ -24,8 +29,8 @@ from app.auth import (
 
 from app.github_service import (
     fetch_user_repositories,
-    fetch_repository_contents,
-    fetch_file_content,
+    get_repository_files,
+    get_file_content,
 )
 
 router = APIRouter()
@@ -40,7 +45,6 @@ def register(
     user: UserCreate,
     db: Session = Depends(get_db)
 ):
-
     existing_user = db.query(User).filter(
         (User.email == user.email) |
         (User.username == user.username)
@@ -74,7 +78,6 @@ def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ):
-
     user = db.query(User).filter(
         User.email == form_data.username
     ).first()
@@ -95,9 +98,7 @@ def login(
         )
 
     access_token = create_access_token(
-        data={
-            "sub": user.email
-        }
+        data={"sub": user.email}
     )
 
     return {
@@ -115,6 +116,7 @@ def get_me(
     current_user: User = Depends(get_current_user)
 ):
     return current_user
+
 
 # =====================================================
 # Get Profile
@@ -137,7 +139,6 @@ def update_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     if profile.full_name is not None:
         current_user.full_name = profile.full_name
 
@@ -168,16 +169,22 @@ def fetch_github_repositories(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     if not current_user.github_username:
         raise HTTPException(
             status_code=400,
             detail="GitHub username not found. Please update your profile first."
         )
 
-    repositories = fetch_user_repositories(
-        current_user.github_username
-    )
+    try:
+        repositories = fetch_user_repositories(
+            current_user.github_username
+        )
+
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        ) from exc
 
     if repositories is None:
         raise HTTPException(
@@ -185,40 +192,71 @@ def fetch_github_repositories(
             detail="GitHub user not found."
         )
 
-    # Delete old repositories
-    db.query(Repository).filter(
+    existing_repositories = db.query(Repository).filter(
         Repository.user_id == current_user.id
-    ).delete()
+    ).all()
 
-    db.commit()
+    repository_map = {
+        repository.full_name.lower(): repository
+        for repository in existing_repositories
+    }
 
     saved_repositories = []
 
     for repo in repositories:
+        full_name = repo["full_name"]
 
-        repository = Repository(
-            user_id=current_user.id,
-            repo_name=repo["name"],
-            full_name=repo["full_name"],
-            description=repo.get("description"),
-            language=repo.get("language"),
-            default_branch=repo.get("default_branch"),
-            stars=repo.get("stargazers_count", 0),
-            forks=repo.get("forks_count", 0),
-            repo_url=repo["html_url"],
+        existing_repository = repository_map.get(
+            full_name.lower()
         )
 
-        db.add(repository)
-        saved_repositories.append(repository)
+        if existing_repository:
+            existing_repository.repo_name = repo["name"]
+            existing_repository.description = repo.get("description")
+            existing_repository.language = repo.get("language")
+            existing_repository.default_branch = repo.get("default_branch")
+            existing_repository.stars = repo.get("stargazers_count", 0)
+            existing_repository.forks = repo.get("forks_count", 0)
+            existing_repository.repo_url = repo["html_url"]
 
-    db.commit()
+            saved_repositories.append(existing_repository)
 
-    for repository in saved_repositories:
-        db.refresh(repository)
+        else:
+            repository = Repository(
+                user_id=current_user.id,
+                repo_name=repo["name"],
+                full_name=full_name,
+                description=repo.get("description"),
+                language=repo.get("language"),
+                default_branch=repo.get("default_branch"),
+                stars=repo.get("stargazers_count", 0),
+                forks=repo.get("forks_count", 0),
+                repo_url=repo["html_url"],
+            )
+
+            db.add(repository)
+
+            repository_map[full_name.lower()] = repository
+            saved_repositories.append(repository)
+
+    try:
+        db.commit()
+
+        for repository in saved_repositories:
+            db.refresh(repository)
+
+    except Exception as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save GitHub repositories."
+        ) from exc
 
     return saved_repositories
 
-    # =====================================================
+
+# =====================================================
 # Get User Repositories
 # =====================================================
 
@@ -230,7 +268,6 @@ def get_repositories(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     repositories = db.query(Repository).filter(
         Repository.user_id == current_user.id
     ).all()
@@ -238,7 +275,12 @@ def get_repositories(
     return repositories
 
 
-@router.post("/review",
+# =====================================================
+# Generate Individual AI Code Review
+# =====================================================
+
+@router.post(
+    "/review",
     response_model=CodeReviewResponse
 )
 def review_code(
@@ -246,7 +288,6 @@ def review_code(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     repository = db.query(Repository).filter(
         Repository.id == request.repository_id,
         Repository.user_id == current_user.id
@@ -258,7 +299,16 @@ def review_code(
             detail="Repository not found."
         )
 
-    ai_review = generate_code_review(request.code)
+    try:
+        ai_review = generate_code_review(request.code)
+
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        ) from exc
+
+    review_score = extract_review_score(ai_review)
 
     review = CodeReview(
         user_id=current_user.id,
@@ -266,14 +316,28 @@ def review_code(
         file_name=request.file_name,
         code=request.code,
         review=ai_review,
-        score=9
+        score=review_score
     )
 
-    db.add(review)
-    db.commit()
-    db.refresh(review)
+    try:
+        db.add(review)
+        db.commit()
+        db.refresh(review)
+
+    except Exception as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save code review."
+        ) from exc
 
     return review
+
+
+# =====================================================
+# Get AI Review History
+# =====================================================
 
 @router.get(
     "/reviews",
@@ -283,7 +347,6 @@ def get_reviews(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-
     reviews = (
         db.query(CodeReview)
         .filter(CodeReview.user_id == current_user.id)
@@ -292,6 +355,12 @@ def get_reviews(
     )
 
     return reviews
+
+
+# =====================================================
+# Analyze Entire GitHub Repository
+# =====================================================
+
 
 @router.post("/repositories/{repository_id}/analyze")
 def analyze_repository(
@@ -311,61 +380,111 @@ def analyze_repository(
         )
 
     owner = repository.full_name.split("/")[0]
-    repo_name = repository.repo_name
+    repo = repository.repo_name
 
-    contents = fetch_repository_contents(owner, repo_name)
+    # Step 1: Fetch Python files.
 
-    if contents is None:
+    try:
+        files = get_repository_files(owner, repo)
+
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc)
+        ) from exc
+
+    if not files:
         raise HTTPException(
             status_code=404,
-            detail="Unable to fetch repository contents."
+            detail="No eligible Python files found."
         )
 
-    supported_extensions = (
-        ".py",
-        ".js",
-        ".ts",
-        ".java",
-        ".cpp",
-        ".c",
-        ".cs",
-        ".go",
-        ".php",
+    # Step 2: Analyze files individually.
+
+    new_reviews = []
+    failed_files = []
+
+    for file in files:
+        file_path = file.get("path", "Unknown file")
+
+        try:
+            code = get_file_content(file["download_url"])
+
+            if not code or not code.strip():
+                failed_files.append({
+                    "file": file_path,
+                    "reason": "File is empty or unavailable."
+                })
+                continue
+
+            review_text = generate_code_review(code)
+            review_score = extract_review_score(review_text)
+
+            new_reviews.append(
+                CodeReview(
+                    user_id=current_user.id,
+                    repository_id=repository.id,
+                    file_name=file_path,
+                    code=code,
+                    review=review_text,
+                    score=review_score
+                )
+            )
+
+        except (RuntimeError, ValueError, KeyError) as exc:
+            failed_files.append({
+                "file": file_path,
+                "reason": str(exc)
+            })
+
+        except Exception:
+            failed_files.append({
+                "file": file_path,
+                "reason": "Unexpected error while analyzing this file."
+            })
+
+    # Step 3: Save all successful reviews.
+
+    if new_reviews:
+        try:
+            db.add_all(new_reviews)
+            db.commit()
+
+        except Exception as exc:
+            db.rollback()
+
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to save repository analysis."
+            ) from exc
+
+    # Step 4: Calculate average score.
+
+    average_score = (
+        round(
+            sum(review.score for review in new_reviews)
+            / len(new_reviews),
+            2
+        )
+        if new_reviews else 0
     )
 
-    analyzed = 0
+    # Step 5: Return analysis results.
 
-    for item in contents:
-
-        if item["type"] != "file":
-            continue
-
-        if not item["name"].endswith(supported_extensions):
-            continue
-
-        code = fetch_file_content(item["download_url"])
-
-        if not code:
-            continue
-
-        review_text = generate_code_review(code)
-
-        review = CodeReview(
-            user_id=current_user.id,
-            repository_id=repository.id,
-            file_name=item["name"],
-            code=code,
-            review=review_text,
-            score=9
+    if not new_reviews:
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "message": "No files could be analyzed.",
+                "failed_files": failed_files
+            }
         )
 
-        db.add(review)
-        analyzed += 1
-
-    db.commit()
-
     return {
-        "message": "Repository analyzed successfully.",
+        "message": "Repository analysis completed.",
         "repository": repository.repo_name,
-        "files_analyzed": analyzed
+        "files_analyzed": len(new_reviews),
+        "failed_files_count": len(failed_files),
+        "failed_files": failed_files,
+        "average_score": average_score
     }

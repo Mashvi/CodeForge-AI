@@ -1,11 +1,19 @@
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from app.models import Base
+from app.config import settings
 
-DATABASE_URL = "postgresql://postgres:CodeForge%40123@localhost:5432/codeforge_ai"
+if not settings.DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is not configured")
 
-engine = create_engine(DATABASE_URL)
+engine = create_engine(
+    settings.DATABASE_URL,
+    pool_pre_ping=True,
+    pool_size=5,
+    max_overflow=10,
+    echo=False
+)
 
 SessionLocal = sessionmaker(
     autocommit=False,
@@ -13,10 +21,10 @@ SessionLocal = sessionmaker(
     bind=engine
 )
 
-Base.metadata.create_all(bind=engine)
 
 def get_db():
     db = SessionLocal()
+
     try:
         yield db
     finally:
